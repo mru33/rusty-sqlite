@@ -28,9 +28,8 @@ fn load_rowids(pager: &mut Pager, root: u32) -> Result<Vec<i64>> {
     crate::storage::table::check_root_page(pager, root)?;
     let mut rowids = Vec::new();
     let mut cursor = crate::storage::btree::TableCursor::new(pager, root)?;
-    while let Some(row) = cursor.next_row_ref() {
-        let (rowid, _) = row?;
-        rowids.push(rowid);
+    while let Some(rowid) = cursor.next_rowid() {
+        rowids.push(rowid?);
     }
     Ok(rowids)
 }
@@ -221,8 +220,8 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
                 {
                     let mut cursor =
                         crate::storage::btree::TableCursor::seek(pager, root, low)?;
-                    while let Some(row) = cursor.next_row_ref() {
-                        let (rowid, _) = row?;
+                    while let Some(rowid) = cursor.next_rowid() {
+                        let rowid = rowid?;
                         if rowid > high {
                             break;
                         }
@@ -266,9 +265,10 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
                 // matches in batches with a sequential hint.
                 let alias_index = def.columns.iter().position(|column| column.rowid_alias);
                 let mut row_values = vec![Value::Null; columns.len()];
-                let all_rowids = load_rowids(pager, root)?;
-                let mut rowids: Vec<i64> = Vec::new();
-                for rowid in all_rowids {
+                let mut rowids = load_rowids(pager, root)?;
+                let mut write = 0usize;
+                for i in 0..rowids.len() {
+                    let rowid = rowids[i];
                     if let Some(ai) = alias_index {
                         row_values[ai] = Value::Integer(rowid);
                     }
@@ -287,9 +287,11 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
                     let context = RowContext::new(&scope);
                     let mut hooks = ExecutorHooks { pager: &mut *pager };
                     if eval::is_truthy(&eval::eval_with(filter_expr, &context, &mut hooks)?) {
-                        rowids.push(rowid);
+                        rowids[write] = rowid;
+                        write += 1;
                     }
                 }
+                rowids.truncate(write);
                 if !rowids.is_empty() {
                     let mut rowid_hint: Option<u32> = None;
                     let mut hint_page_valid = false;
@@ -331,15 +333,7 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
             // Simplest bulk delete: no WHERE, no RETURNING, no hooks, no indexes.
             // Scan rowids once, then batch-delete with a sequential hint to avoid
             // per-row root-to-leaf descents.
-            crate::storage::table::check_root_page(pager, root)?;
-            let mut rowids: Vec<i64> = Vec::new();
-            {
-                let mut cursor = crate::storage::btree::TableCursor::new(pager, root)?;
-                while let Some(row) = cursor.next_row_ref() {
-                    let (rowid, _) = row?;
-                    rowids.push(rowid);
-                }
-            }
+            let rowids = load_rowids(pager, root)?;
             if !rowids.is_empty() {
                 let mut rowid_hint: Option<u32> = None;
                 let mut hint_page_valid = false;

@@ -317,23 +317,24 @@ fn cell_len(kind: TreeKind, cell: &[u8], interior: bool, usable: u32) -> Result<
 ///
 /// For interior pages the cell at `index - 1` is promoted to the parent,
 /// so it counts toward neither half.
-fn split_point(cells: &[Vec<u8>], kind: u8, header_offset: usize) -> usize {
+fn split_point<T: AsRef<[u8]>>(cells: &[T], kind: u8, header_offset: usize) -> usize {
     let header = if matches!(kind, PAGE_INTERIOR_TABLE | PAGE_INTERIOR_INDEX) {
         12
     } else {
         8
     };
-    let total: usize = cells.iter().map(|cell| cell_space(cell)).sum();
+    let total: usize = cells.iter().map(|cell| cell_space(cell.as_ref())).sum();
     let mut best = 1;
     let mut best_cost = usize::MAX;
     let mut prefix = 0;
     for index in 1..cells.len() {
-        prefix += cell_space(&cells[index - 1]);
+        let prev = cell_space(cells[index - 1].as_ref());
+        prefix += prev;
         let (left_count, left_bytes, right_count, right_bytes) =
             if matches!(kind, PAGE_INTERIOR_TABLE | PAGE_INTERIOR_INDEX) {
                 (
                     index - 1,
-                    prefix - cell_space(&cells[index - 1]),
+                    prefix - prev,
                     cells.len() - index,
                     total - prefix,
                 )
@@ -750,7 +751,7 @@ impl<'p> BtreeWriter<'p> {
             return Err(Error::Unsupported("index entry insert into a table b-tree"));
         }
         let cell = self.build_leaf_cell(None, payload)?;
-        self.append_cell(cell)
+        self.append_cell(&cell)
     }
 
     /// Deletes the row with `rowid`, returning whether it existed.
@@ -1952,7 +1953,7 @@ impl<'p> BtreeWriter<'p> {
 
     /// Replaces the page with an empty page of the writer's kind.
     pub fn reset(&mut self) -> Result<()> {
-        self.write_cells(self.root, self.kind.leaf(), &[], None)
+        self.write_cells(self.root, self.kind.leaf(), &[] as &[&[u8]], None)
     }
 
     fn insert_cell(&mut self, cell: Vec<u8>) -> Result<()> {
@@ -2054,7 +2055,7 @@ impl<'p> BtreeWriter<'p> {
             return Err(Error::Unsupported("rowid insert into an index b-tree"));
         }
         let cell = self.build_leaf_cell(Some(rowid), payload)?;
-        self.append_cell(cell)
+        self.append_cell(&cell)
     }
 
     /// Appends a sequential rowid row, reusing a hinted rightmost leaf when possible.
@@ -2280,8 +2281,45 @@ impl<'p> BtreeWriter<'p> {
                                 return Ok(());
                             }
                             Ok(false) => {
-                                // Page full: make pager see current buffered state before
-                                // normal fallback reads.
+                                // Page full on the hinted rightmost leaf. Split directly
+                                // from the buffered page (which still contains all
+                                // previously deferred appends) to avoid an extra pager
+                                // flush/read/append attempt.
+                                build_table_leaf_cell_into_no_overflow(rowid, payload, local, cell_buf);
+                                let mut writer = BtreeWriter::table(pager, root);
+                                let (path, _stale_leaf_page) = writer.find_rightmost_leaf()?;
+                                if path.leaf == leaf_pgno {
+                                    let header = PageHeader::parse(page_buf, leaf_pgno)?;
+                                    let mut cells: Vec<&[u8]> = Vec::with_capacity(header.n_cells + 1);
+                                    for index in 0..header.n_cells {
+                                        let pointer = header.cell_pointer(page_buf, index)?;
+                                        let len = table_leaf_cell_len(
+                                            page_buf
+                                                .get(pointer..)
+                                                .ok_or(Error::InvalidDatabase("cell out of range"))?,
+                                            usable,
+                                        )?;
+                                        let end = pointer
+                                            .checked_add(len)
+                                            .ok_or(Error::InvalidDatabase("cell too large"))?;
+                                        cells.push(
+                                            page_buf
+                                                .get(pointer..end)
+                                                .ok_or(Error::InvalidDatabase("cell out of range"))?,
+                                        );
+                                    }
+                                    cells.push(cell_buf.as_slice());
+                                    writer.finish_append_insert(&path, &cells)?;
+                                    let (new_path, _) = writer.find_rightmost_leaf()?;
+                                    *hint = Some(new_path.leaf);
+                                    *hint_page_valid = false;
+                                    *deferred_dirty = false;
+                                    *leaf_state = None;
+                                    page_buf.clear();
+                                    return Ok(());
+                                }
+                                // Hint was stale; make pager see buffered state and fall
+                                // back to the normal path below.
                                 Self::flush_deferred_append_hint_page_buf(
                                     pager,
                                     hint,
@@ -2291,6 +2329,7 @@ impl<'p> BtreeWriter<'p> {
                                 )?;
                                 *hint_page_valid = false;
                                 *leaf_state = None;
+                                // cell_buf was already built for the fallback.
                             }
                             Err(e) => {
                                 let _ = Self::flush_deferred_append_hint_page_buf(
@@ -2357,8 +2396,43 @@ impl<'p> BtreeWriter<'p> {
                             return Ok(());
                         }
                         Ok(false) => {
-                            // Cannot append in place; make pager see current
-                            // buffered state before normal fallback reads.
+                            // Page full on the hinted rightmost leaf. Split directly
+                            // from the buffered page (which still contains all
+                            // previously deferred appends).
+                            let mut writer = BtreeWriter::table(pager, root);
+                            let (path, _stale_leaf_page) = writer.find_rightmost_leaf()?;
+                            if path.leaf == leaf_pgno {
+                                let header = PageHeader::parse(page_buf, leaf_pgno)?;
+                                let mut cells: Vec<&[u8]> = Vec::with_capacity(header.n_cells + 1);
+                                for index in 0..header.n_cells {
+                                    let pointer = header.cell_pointer(page_buf, index)?;
+                                    let len = table_leaf_cell_len(
+                                        page_buf
+                                            .get(pointer..)
+                                            .ok_or(Error::InvalidDatabase("cell out of range"))?,
+                                        usable,
+                                    )?;
+                                    let end = pointer
+                                        .checked_add(len)
+                                        .ok_or(Error::InvalidDatabase("cell too large"))?;
+                                    cells.push(
+                                        page_buf
+                                            .get(pointer..end)
+                                            .ok_or(Error::InvalidDatabase("cell out of range"))?,
+                                    );
+                                }
+                                cells.push(cell_buf.as_slice());
+                                writer.finish_append_insert(&path, &cells)?;
+                                let (new_path, _) = writer.find_rightmost_leaf()?;
+                                *hint = Some(new_path.leaf);
+                                *hint_page_valid = false;
+                                *deferred_dirty = false;
+                                *leaf_state = None;
+                                page_buf.clear();
+                                return Ok(());
+                            }
+                            // Hint was stale; make pager see buffered state and fall
+                            // back to the normal path below.
                             Self::flush_deferred_append_hint_page_buf(
                                 pager,
                                 hint,
@@ -2483,10 +2557,25 @@ impl<'p> BtreeWriter<'p> {
             return Ok(());
         }
 
-        let mut cells = writer.cells_from_page(&page, &header, usable)?;
+        let mut cells: Vec<&[u8]> = Vec::with_capacity(header.n_cells + 1);
+        for index in 0..header.n_cells {
+            let pointer = header.cell_pointer(&page, index)?;
+            let len = table_leaf_cell_len(
+                page.get(pointer..)
+                    .ok_or(Error::InvalidDatabase("cell out of range"))?,
+                usable,
+            )?;
+            let end = pointer
+                .checked_add(len)
+                .ok_or(Error::InvalidDatabase("cell too large"))?;
+            cells.push(
+                page.get(pointer..end)
+                    .ok_or(Error::InvalidDatabase("cell out of range"))?,
+            );
+        }
         // append_row contract: rowid is strictly greater than all existing rowids.
-        cells.push(std::mem::take(cell_buf));
-        writer.finish_insert(&path, &cells)?;
+        cells.push(cell_buf.as_slice());
+        writer.finish_append_insert(&path, &cells)?;
         let (new_path, _) = writer.find_rightmost_leaf()?;
         *hint = Some(new_path.leaf);
         // finish_insert may have split/rebalanced; cached leaf buffer is not valid.
@@ -2497,9 +2586,9 @@ impl<'p> BtreeWriter<'p> {
         Ok(())
     }
 
-    fn append_cell(&mut self, cell: Vec<u8>) -> Result<()> {
+    fn append_cell(&mut self, cell: &[u8]) -> Result<()> {
         let usable = self.pager.header().usable_size();
-        let probe = cell_key(self.kind, &cell, false, usable)?;
+        let probe = cell_key(self.kind, cell, false, usable)?;
         let (path, mut page) = self.find_rightmost_leaf()?;
         let header = PageHeader::parse(&page, path.leaf)?;
         if header.kind != self.kind.leaf() {
@@ -2507,14 +2596,31 @@ impl<'p> BtreeWriter<'p> {
         }
 
         if self.kind == TreeKind::Table
-            && self.try_append_table_leaf_from_page(&mut page, &header, path.leaf, probe, &cell, usable)?
+            && self.try_append_table_leaf_from_page(&mut page, &header, path.leaf, probe, cell, usable)?
         {
             return Ok(());
         }
 
-        let mut cells = self.cells_from_page(&page, &header, usable)?;
+        let mut cells: Vec<&[u8]> = Vec::with_capacity(header.n_cells + 1);
+        for index in 0..header.n_cells {
+            let pointer = header.cell_pointer(&page, index)?;
+            let len = cell_len(
+                self.kind,
+                page.get(pointer..)
+                    .ok_or(Error::InvalidDatabase("cell out of range"))?,
+                false,
+                usable,
+            )?;
+            let end = pointer
+                .checked_add(len)
+                .ok_or(Error::InvalidDatabase("cell too large"))?;
+            cells.push(
+                page.get(pointer..end)
+                    .ok_or(Error::InvalidDatabase("cell out of range"))?,
+            );
+        }
         cells.push(cell);
-        self.finish_insert(&path, &cells)
+        self.finish_append_insert(&path, &cells)
     }
 
     /// Writes the modified leaf and propagates any split up the tree.
@@ -2523,13 +2629,29 @@ impl<'p> BtreeWriter<'p> {
             return Ok(());
         }
 
-        let mut pending = if self.fits(path.leaf, self.kind.leaf(), cells) {
+        let pending = if self.fits(path.leaf, self.kind.leaf(), cells) {
             self.write_cells(path.leaf, self.kind.leaf(), cells, None)?;
             None
         } else {
             self.split_page(path.leaf, self.kind.leaf(), cells, None)?
         };
+        self.propagate_split(path, pending)
+    }
 
+    /// Writes the modified leaf for a rightmost append and propagates any split
+    /// up the tree. Rebalancing is skipped because moving cells left is wasted
+    /// work for a sequential append workload.
+    fn finish_append_insert<T: AsRef<[u8]>>(&mut self, path: &LeafPath, cells: &[T]) -> Result<()> {
+        let pending = if self.fits(path.leaf, self.kind.leaf(), cells) {
+            self.write_cells(path.leaf, self.kind.leaf(), cells, None)?;
+            None
+        } else {
+            self.split_page(path.leaf, self.kind.leaf(), cells, None)?
+        };
+        self.propagate_split(path, pending)
+    }
+
+    fn propagate_split(&mut self, path: &LeafPath, mut pending: Option<Split>) -> Result<()> {
         for &(parent, child_index) in path.interior.iter().rev() {
             let Some(split) = pending.take() else {
                 break;
@@ -2777,7 +2899,7 @@ impl<'p> BtreeWriter<'p> {
                 if !self.merge_separator_into_leaf(right, &separator, true)? {
                     // The sibling cannot absorb the separator. Keep the empty
                     // leaf in place and rebuild the index around it.
-                    self.write_cells(path.leaf, self.kind.leaf(), &[], None)?;
+                    self.write_cells(path.leaf, self.kind.leaf(), &[] as &[&[u8]], None)?;
                     self.rebuild_index()?;
                     return Ok(true);
                 }
@@ -2788,7 +2910,7 @@ impl<'p> BtreeWriter<'p> {
                 };
                 let left = interior_child(&separator)?;
                 if !self.merge_separator_into_leaf(left, &separator, false)? {
-                    self.write_cells(path.leaf, self.kind.leaf(), &[], None)?;
+                    self.write_cells(path.leaf, self.kind.leaf(), &[] as &[&[u8]], None)?;
                     self.rebuild_index()?;
                     return Ok(true);
                 }
@@ -2826,7 +2948,7 @@ impl<'p> BtreeWriter<'p> {
             // The parent has no separator left. Replacing it by its only
             // child in the grandparent would put that child one level too
             // high, so rebuild the index from its remaining entries instead.
-            self.write_cells(parent, self.kind.interior(), &[], Some(survivor))?;
+            self.write_cells(parent, self.kind.interior(), &[] as &[&[u8]], Some(survivor))?;
             self.pager.free_page(path.leaf)?;
             self.rebuild_index()?;
             return Ok(true);
@@ -2840,7 +2962,7 @@ impl<'p> BtreeWriter<'p> {
         // chain was already released), so it must be unlinked before the
         // rebuild scans the tree: otherwise the rebuild would reinsert that
         // cell and resurrect a freed overflow chain.
-        self.write_cells(parent, self.kind.interior(), &[], Some(survivor))?;
+        self.write_cells(parent, self.kind.interior(), &[] as &[&[u8]], Some(survivor))?;
         self.pager.free_page(path.leaf)?;
         self.rebuild_table()?;
         Ok(true)
@@ -2882,7 +3004,7 @@ impl<'p> BtreeWriter<'p> {
                 self.pager.free_page(page)?;
             }
         }
-        self.write_cells(self.root, self.kind.leaf(), &[], None)?;
+        self.write_cells(self.root, self.kind.leaf(), &[] as &[&[u8]], None)?;
         for entry in entries {
             self.insert_cell(entry)?;
         }
@@ -2934,7 +3056,7 @@ impl<'p> BtreeWriter<'p> {
                 self.pager.free_page(page)?;
             }
         }
-        self.write_cells(self.root, self.kind.leaf(), &[], None)?;
+        self.write_cells(self.root, self.kind.leaf(), &[] as &[&[u8]], None)?;
         for entry in entries {
             self.insert_cell(entry)?;
         }
@@ -3296,27 +3418,27 @@ impl<'p> BtreeWriter<'p> {
         Ok((header.kind, cells, rightmost))
     }
 
-    fn fits(&self, pgno: u32, kind: u8, cells: &[Vec<u8>]) -> bool {
+    fn fits<T: AsRef<[u8]>>(&self, pgno: u32, kind: u8, cells: &[T]) -> bool {
         let header_offset = if pgno == 1 { 100 } else { 0 };
         self.fits_cells(header_offset, kind, cells)
     }
 
-    fn fits_cells(&self, header_offset: usize, kind: u8, cells: &[Vec<u8>]) -> bool {
+    fn fits_cells<T: AsRef<[u8]>>(&self, header_offset: usize, kind: u8, cells: &[T]) -> bool {
         let header_size = if matches!(kind, PAGE_INTERIOR_TABLE | PAGE_INTERIOR_INDEX) {
             12
         } else {
             8
         };
-        let content: usize = cells.iter().map(|cell| cell_space(cell)).sum();
+        let content: usize = cells.iter().map(|cell| cell_space(cell.as_ref())).sum();
         header_offset + header_size + cells.len() * 2 + content
             <= self.pager.header().usable_size() as usize
     }
 
-    fn write_cells(
+    fn write_cells<T: AsRef<[u8]>>(
         &mut self,
         pgno: u32,
         kind: u8,
-        cells: &[Vec<u8>],
+        cells: &[T],
         rightmost: Option<u32>,
     ) -> Result<()> {
         self.write_cells_impl(pgno, kind, cells, rightmost)
@@ -3490,7 +3612,7 @@ impl<'p> BtreeWriter<'p> {
     /// into their parent (index leaves and interior pages), the index of each
     /// promoted cell. A balanced two-way split is preferred; when the cells
     /// are too large for that, greedy packing uses as many pages as needed.
-    fn plan_split(&self, cells: &[Vec<u8>], kind: u8, header_offset: usize) -> Result<SplitPlan> {
+    fn plan_split<T: AsRef<[u8]>>(&self, cells: &[T], kind: u8, header_offset: usize) -> Result<SplitPlan> {
         let promoting = kind != PAGE_LEAF_TABLE;
         let len = cells.len();
         let mid = split_point(cells, kind, header_offset);
@@ -3557,11 +3679,11 @@ impl<'p> BtreeWriter<'p> {
     }
 
     /// Splits a full page. A root split finishes the operation in place.
-    fn split_page(
+    fn split_page<T: AsRef<[u8]>>(
         &mut self,
         pgno: u32,
         kind: u8,
-        cells: &[Vec<u8>],
+        cells: &[T],
         rightmost: Option<u32>,
     ) -> Result<Option<Split>> {
         if pgno == self.root {
@@ -3584,19 +3706,19 @@ impl<'p> BtreeWriter<'p> {
         let mut group_rightmost = vec![None; groups.len()];
         for index in 1..groups.len() {
             let separator = if interior {
-                let cell = &cells[promoted[index - 1]];
+                let cell = cells[promoted[index - 1]].as_ref();
                 group_rightmost[index - 1] = Some(interior_child(cell)?);
-                let mut separator = cell.clone();
+                let mut separator = cell.to_vec();
                 separator[0..4].copy_from_slice(&pages[index - 1].to_be_bytes());
                 separator
             } else if promoting {
                 // Index leaf: the promoted entry leaves the leaf for the parent.
                 let mut separator = pages[index - 1].to_be_bytes().to_vec();
-                separator.extend_from_slice(&cells[promoted[index - 1]]);
+                separator.extend_from_slice(cells[promoted[index - 1]].as_ref());
                 separator
             } else {
                 let last = groups[index - 1].1 - 1;
-                self.separator_from_leaf(&cells[last], pages[index - 1])?
+                self.separator_from_leaf(cells[last].as_ref(), pages[index - 1])?
             };
             rights.push((pages[index], separator));
         }
@@ -3614,11 +3736,11 @@ impl<'p> BtreeWriter<'p> {
         Ok(Some(Split { rights }))
     }
 
-    fn split_root(
+    fn split_root<T: AsRef<[u8]>>(
         &mut self,
         root: u32,
         kind: u8,
-        cells: &[Vec<u8>],
+        cells: &[T],
         rightmost: Option<u32>,
     ) -> Result<()> {
         // Every group is written to a freshly allocated page, never to page 1,
@@ -3637,18 +3759,18 @@ impl<'p> BtreeWriter<'p> {
         let mut group_rightmost = vec![None; groups.len()];
         for index in 1..groups.len() {
             let separator = if interior {
-                let cell = &cells[promoted[index - 1]];
+                let cell = cells[promoted[index - 1]].as_ref();
                 group_rightmost[index - 1] = Some(interior_child(cell)?);
-                let mut separator = cell.clone();
+                let mut separator = cell.to_vec();
                 separator[0..4].copy_from_slice(&pages[index - 1].to_be_bytes());
                 separator
             } else if promoting {
                 let mut separator = pages[index - 1].to_be_bytes().to_vec();
-                separator.extend_from_slice(&cells[promoted[index - 1]]);
+                separator.extend_from_slice(cells[promoted[index - 1]].as_ref());
                 separator
             } else {
                 let last = groups[index - 1].1 - 1;
-                self.separator_from_leaf(&cells[last], pages[index - 1])?
+                self.separator_from_leaf(cells[last].as_ref(), pages[index - 1])?
             };
             separators.push(separator);
         }
@@ -3680,7 +3802,7 @@ pub fn create_empty_tree(pager: &mut Pager, kind: TreeKind) -> Result<u32> {
         kind,
         key_info: KeyInfo::empty(),
     };
-    writer.write_cells(pgno, kind.leaf(), &[], None)?;
+    writer.write_cells(pgno, kind.leaf(), &[] as &[&[u8]], None)?;
     Ok(pgno)
 }
 

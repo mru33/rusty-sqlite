@@ -1650,7 +1650,7 @@ pub fn encode_with(values: &[Value], encoding: TextEncoding) -> Vec<u8> {
     // The header size includes its own varint, so solve for it.
     let mut header_size = serial_bytes + 1;
     loop {
-        let size_len = if (header_size as u64) <= 0x7f {
+        let size_len = if header_size <= 0x7f {
             1
         } else {
             varint::encoded_len(header_size as u64)
@@ -1662,9 +1662,17 @@ pub fn encode_with(values: &[Value], encoding: TextEncoding) -> Vec<u8> {
     }
 
     let mut out = Vec::with_capacity(header_size + body_len);
-    varint::encode_into(header_size as u64, &mut out);
+    if header_size <= 0x7f {
+        out.push(header_size as u8);
+    } else {
+        varint::encode_into(header_size as u64, &mut out);
+    }
     for &st in &serials {
-        varint::encode_into(st, &mut out);
+        if st <= 0x7f {
+            out.push(st as u8);
+        } else {
+            varint::encode_into(st, &mut out);
+        }
     }
     for (value, &st) in values.iter().zip(&serials) {
         encode_body(value, st, encoding, &mut out);
@@ -1699,7 +1707,9 @@ pub fn encode_projected_into(
     out: &mut Vec<u8>,
 ) {
     serials.clear();
-    serials.reserve(indices.len());
+    if serials.capacity() < indices.len() {
+        serials.reserve(indices.len() - serials.capacity());
+    }
 
     let mut serial_bytes = 0usize;
     let mut body_len = 0usize;
@@ -1722,7 +1732,7 @@ pub fn encode_projected_into(
 
     let mut header_size = serial_bytes + 1;
     loop {
-        let size_len = if (header_size as u64) <= 0x7f {
+        let size_len = if header_size <= 0x7f {
             1
         } else {
             varint::encoded_len(header_size as u64)
@@ -1734,11 +1744,25 @@ pub fn encode_projected_into(
     }
 
     out.clear();
-    out.reserve(header_size + body_len);
-    varint::encode_into(header_size as u64, out);
-    for &st in serials.iter() {
-        varint::encode_into(st, out);
+    let total = header_size + body_len;
+    if out.capacity() < total {
+        out.reserve(total - out.capacity());
     }
+
+    if header_size <= 0x7f {
+        out.push(header_size as u8);
+    } else {
+        varint::encode_into(header_size as u64, out);
+    }
+
+    for &st in serials.iter() {
+        if st <= 0x7f {
+            out.push(st as u8);
+        } else {
+            varint::encode_into(st, out);
+        }
+    }
+
     for (&index, &st) in indices.iter().zip(serials.iter()) {
         let value = if index < values_len {
             &values[index]
@@ -1750,29 +1774,22 @@ pub fn encode_projected_into(
 }
 
 #[inline]
-fn integer_serial(value: i64) -> u64 {
+fn integer_serial_and_size(value: i64) -> (u64, usize) {
     match value {
-        0 => 8,
-        1 => 9,
-        v if (-128..=127).contains(&v) => 1,
-        v if (-32_768..=32_767).contains(&v) => 2,
-        v if (-8_388_608..=8_388_607).contains(&v) => 3,
-        v if (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&v) => 4,
-        v if (-(1 << 47)..(1 << 47)).contains(&v) => 5,
-        _ => 6,
-    }
-}
-
-#[inline]
-fn integer_width(serial_type: u64) -> usize {
-    match serial_type {
-        1 => 1,
-        2 => 2,
-        3 => 3,
-        4 => 4,
-        5 => 6,
-        6 | 7 => 8,
-        _ => 0,
+        0 => (8, 0),
+        1 => (9, 0),
+        -128..=127 => (1, 1),
+        -32_768..=32_767 => (2, 2),
+        -8_388_608..=8_388_607 => (3, 3),
+        _ => {
+            if (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&value) {
+                (4, 4)
+            } else if (-(1_i64 << 47)..(1_i64 << 47)).contains(&value) {
+                (5, 6)
+            } else {
+                (6, 8)
+            }
+        }
     }
 }
 
@@ -1782,10 +1799,7 @@ fn integer_width(serial_type: u64) -> usize {
 fn serial_type_and_size(value: &Value, encoding: TextEncoding) -> (u64, usize) {
     match value {
         Value::Null => (0, 0),
-        Value::Integer(value) => {
-            let st = integer_serial(*value);
-            (st, integer_width(st))
-        }
+        Value::Integer(value) => integer_serial_and_size(*value),
         Value::Real(_) => (7, 8),
         Value::Text(text) => {
             let len = encoded_text_len(text, encoding);
@@ -1802,14 +1816,38 @@ fn serial_type_and_size(value: &Value, encoding: TextEncoding) -> (u64, usize) {
 fn encode_body(value: &Value, st: u64, encoding: TextEncoding, body: &mut Vec<u8>) {
     match value {
         Value::Null => {}
-        Value::Integer(value) => {
-            let width = integer_width(st);
-            let bytes = value.to_be_bytes();
-            body.extend_from_slice(&bytes[8 - width..]);
-        }
+        Value::Integer(value) => match st {
+            8 | 9 => {}
+            1 => body.push(*value as u8),
+            2 => body.extend_from_slice(&(*value as i16).to_be_bytes()),
+            3 => body.extend_from_slice(&(*value as i32).to_be_bytes()[1..]),
+            4 => body.extend_from_slice(&(*value as i32).to_be_bytes()),
+            5 => body.extend_from_slice(&value.to_be_bytes()[2..]),
+            6 => body.extend_from_slice(&value.to_be_bytes()),
+            _ => {
+                let width = integer_width_from_serial(st);
+                if width != 0 {
+                    let bytes = value.to_be_bytes();
+                    body.extend_from_slice(&bytes[8 - width..]);
+                }
+            }
+        },
         Value::Real(value) => body.extend_from_slice(&value.to_be_bytes()),
         Value::Text(text) => encode_text_into(text, encoding, body),
         Value::Blob(blob) => body.extend_from_slice(blob),
+    }
+}
+
+#[inline]
+fn integer_width_from_serial(serial_type: u64) -> usize {
+    match serial_type {
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        5 => 6,
+        6 | 7 => 8,
+        _ => 0,
     }
 }
 

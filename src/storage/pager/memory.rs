@@ -12,7 +12,7 @@
 //! state a `ROLLBACK` returns to.
 
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{HashSet, HashMap, VecDeque},
     fs::{File, OpenOptions},
     path::{Path, PathBuf},
     rc::Rc,
@@ -130,7 +130,7 @@ impl Pager {
             cache_stamp: None,
             // Every in-memory page stays dirty so the clock eviction never
             // drops a page: the cache is the only copy of the database.
-            dirty: BTreeSet::from([1u32]),
+            dirty: HashSet::from([1u32]),
             journal: None,
             original_pages: 1,
             db_size_pages: 1,
@@ -211,7 +211,7 @@ impl Pager {
         pager.cache.clear();
         pager.cache_ring.clear();
         pager.cache_ref.clear();
-        let mut dirty = BTreeSet::new();
+        let mut dirty = HashSet::new();
         for index in 0..db_size_pages {
             let start = index as usize * page_size;
             let number = index + 1;
@@ -276,7 +276,7 @@ impl Pager {
         self.savepoints.clear();
         self.journal = None;
 
-        let mut dirty = BTreeSet::new();
+        let mut dirty = HashSet::new();
         for index in 0..db_size_pages {
             let start = index as usize * page_size;
             let number = index + 1;

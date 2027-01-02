@@ -38,7 +38,7 @@ use crate::{
     sql::ast::TableDef,
 };
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::{Seek, SeekFrom, Write},
     ops::Deref,
@@ -176,7 +176,7 @@ pub struct Pager {
     /// Change counter and schema cookie the caches were built from, so a
     /// read-only connection notices an external writer.
     cache_stamp: Option<(u32, u32)>,
-    dirty: BTreeSet<u32>,
+    dirty: HashSet<u32>,
     journal: Option<Journal>,
     /// Database size when the pager was opened, in pages.
     original_pages: u32,
@@ -466,7 +466,7 @@ struct Savepoint {
     /// The page cache at savepoint time. Pages are shared through `Rc`, so
     /// taking a snapshot only copies pointers.
     cache: cache::PageMap<PageData>,
-    dirty: BTreeSet<u32>,
+    dirty: HashSet<u32>,
     db_size_pages: u32,
     header: Header,
     /// Pending foreign key checks at savepoint time.
@@ -1202,8 +1202,33 @@ impl Pager {
         f: impl FnOnce(&mut [u8]) -> Result<T>,
     ) -> Result<T> {
         self.validate_write(page_number, self.header.page_size as usize)?;
-
         let page_size = self.header.page_size as usize;
+
+        if self.dirty.contains(&page_number) {
+            // Fast path: page is already dirty and cached (dirty pages are not
+            // evicted). Skip the extra cache size lookup on the hot path.
+            let slot = self
+                .cache
+                .get_mut(&page_number)
+                .ok_or(Error::InvalidDatabase("page missing from cache"))?;
+
+            if slot.start == 0
+                && slot.len == page_size
+                && let Some(buf) = Rc::get_mut(&mut slot.buffer)
+            {
+                let result = f(buf.as_mut_slice())?;
+                self.cache_writes += 1;
+                return Ok(result);
+            }
+
+            // Shared (savepoint snapshot) or windowed: clone to a unique buffer.
+            let mut owned = slot.as_slice().to_vec();
+            let result = f(&mut owned)?;
+            *slot = PageData::from_owned(owned);
+            self.cache_writes += 1;
+            return Ok(result);
+        }
+
         if let Some(len) = self.cache.get(&page_number).map(|p| p.as_slice().len()) {
             if len != page_size {
                 return Err(Error::InvalidDatabase("page has the wrong size"));
@@ -1221,11 +1246,9 @@ impl Pager {
             }
         }
 
-        if !self.dirty.contains(&page_number) {
-            // Journal original before first mutation.
-            self.journal_new_dirty_page(page_number)?;
-            self.dirty.insert(page_number);
-        }
+        // Journal original before first mutation.
+        self.journal_new_dirty_page(page_number)?;
+        self.dirty.insert(page_number);
 
         let slot = self
             .cache
@@ -1272,12 +1295,13 @@ impl Pager {
 
     #[inline]
     fn journal_new_dirty_page(&mut self, page_number: u32) -> Result<()> {
-        // An in-memory database has no journal: the page cache is the only
-        // copy and transactions roll back from savepoint snapshots.
-        if !self.is_memory() {
-            self.journal_page(page_number)?;
+        // In WAL mode the uncommitted frames of the log are the rollback
+        // record, and an in-memory database has no rollback journal. Skip the
+        // journal module entirely in those cases.
+        if self.wal.is_some() || self.is_memory() {
+            return Ok(());
         }
-        Ok(())
+        self.journal_page(page_number)
     }
 
     /// Appends a new page or reuses one from the freelist.
@@ -1744,7 +1768,8 @@ impl Pager {
         if self.is_memory() || self.wal.is_some() || self.dirty.is_empty() {
             return Ok(());
         }
-        let order: Vec<u32> = self.dirty.iter().copied().collect();
+        let mut order: Vec<u32> = self.dirty.iter().copied().collect();
+        order.sort_unstable();
         self.write_dirty_pages(&order)
     }
 
@@ -2048,7 +2073,8 @@ impl Pager {
             sync_parent_directory(path);
         }
 
-        let order: Vec<u32> = self.dirty.iter().copied().collect();
+        let mut order: Vec<u32> = self.dirty.iter().copied().collect();
+        order.sort_unstable();
         self.started_writing = true;
         if let Err(err) = self.write_dirty_pages(&order) {
             // The database may be half written: keep the journal and refuse
@@ -2085,7 +2111,7 @@ impl Pager {
     fn write_dirty_pages(&mut self, order: &[u32]) -> Result<()> {
         let page_size = u64::from(self.header.page_size);
         let page_len = self.header.page_size as usize;
-        let mut run_buf: Vec<u8> = Vec::new();
+        let mut run_buf: Vec<u8> = Vec::with_capacity(64 * page_len);
         let mut i = 0;
         while i < order.len() {
             let mut run_end = i + 1;
@@ -2105,11 +2131,7 @@ impl Pager {
                     .ok_or(Error::InvalidDatabase("dirty page missing from cache"))?;
                 Self::write_file_at(&mut self.file, offset, data.as_slice())?;
             } else {
-                let run_len = (run_end - i) * page_len;
                 run_buf.clear();
-                if run_buf.capacity() < run_len {
-                    run_buf.reserve(run_len - run_buf.capacity());
-                }
                 for &page_number in &order[i..run_end] {
                     let data = self
                         .cache

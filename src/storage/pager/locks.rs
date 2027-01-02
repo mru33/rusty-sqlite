@@ -1,7 +1,7 @@
 //! Opening, locking and closing the database file.
 
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{HashSet, HashMap, VecDeque},
     fs::File,
     hash::BuildHasherDefault,
     io::Read,
@@ -151,7 +151,7 @@ impl Pager {
             cache_ring: VecDeque::new(),
             cache_ref: super::cache::PageMap::with_capacity_and_hasher(super::cache::PCACHE_INIT_PAGES, BuildHasherDefault::default()),
             cache_stamp,
-            dirty: BTreeSet::new(),
+            dirty: HashSet::new(),
             journal: None,
             original_pages: db_size_pages,
             db_size_pages,
@@ -447,7 +447,7 @@ impl Pager {
             cache_ring: VecDeque::new(),
             cache_ref: super::cache::PageMap::with_capacity_and_hasher(super::cache::PCACHE_INIT_PAGES, BuildHasherDefault::default()),
             cache_stamp,
-            dirty: BTreeSet::new(),
+            dirty: HashSet::new(),
             journal: None,
             original_pages: db_size_pages,
             db_size_pages,

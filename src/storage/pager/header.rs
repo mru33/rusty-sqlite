@@ -2,7 +2,7 @@
 //! cache derived from the schema cookie.
 
 use std::{
-    collections::BTreeSet,
+    collections::HashSet,
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     rc::Rc,
@@ -635,7 +635,7 @@ impl Pager {
             self.cache = PageMap::from_iter([(1u32, PageData::from_owned(page))]);
             self.cache_ring.clear();
             self.cache_ref.clear();
-            self.dirty = BTreeSet::from([1u32]);
+            self.dirty = HashSet::from([1u32]);
             self.db_size_pages = 1;
             self.original_pages = 1;
             self.reset_cache_ring();
