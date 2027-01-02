@@ -5,7 +5,11 @@
 //! Splits propagate up the search path and a root split keeps the root page
 //! number stable by copying its content into two new children.
 
-use std::{cmp::Ordering, collections::HashSet};
+use std::{cell::RefCell, cmp::Ordering, collections::HashSet};
+
+thread_local! {
+    static DELETE_BATCH_SCRATCH_PAGE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 use crate::{
     error::{Error, Result},
@@ -1477,36 +1481,46 @@ impl<'p> BtreeWriter<'p> {
         rowids: &[i64],
         usable: u32,
     ) -> Result<Option<usize>> {
-        // Collect cell extents once (ptr,len) and total content size.
-        let mut cells: Vec<(u16, u16)> = Vec::with_capacity(header.n_cells);
-        let mut total_content = 0usize;
-        for index in 0..header.n_cells {
-            let pointer = header.cell_pointer(page_buf, index)?;
-            let cell = page_buf
-                .get(pointer..)
-                .ok_or(Error::InvalidDatabase("cell out of range"))?;
-            let len = table_leaf_cell_len(cell, usable)?;
-            let end = pointer
-                .checked_add(len)
-                .ok_or(Error::InvalidDatabase("cell too large"))?;
-            if end > page_buf.len() {
-                return Err(Error::InvalidDatabase("cell out of range"));
-            }
-            total_content += cell_space_len(len);
-            let ptr_u16 = u16::try_from(pointer)
-                .map_err(|_| Error::InvalidDatabase("cell offset does not fit in u16"))?;
-            let len_u16 =
-                u16::try_from(len).map_err(|_| Error::InvalidDatabase("cell too large"))?;
-            cells.push((ptr_u16, len_u16));
-        }
+        let usable_usize = usable as usize;
+        let page_size = self.pager.header().page_size as usize;
+        let header_offset = header.header_offset;
+        let fragmented = page_buf.get(header_offset + 7).copied().unwrap_or(0);
+        let defragmented = header.first_freeblock == 0 && fragmented == 0;
 
-        // Binary search for the first rowid.
+        // For defragmented pages, total live content is the packed tail.
+        let total_content = if defragmented {
+            if header.content_start > usable_usize {
+                return Err(Error::InvalidDatabase("invalid content start"));
+            }
+            usable_usize - header.content_start
+        } else {
+            let mut total = 0usize;
+            for index in 0..header.n_cells {
+                let pointer = header.cell_pointer(page_buf, index)?;
+                let cell = page_buf
+                    .get(pointer..)
+                    .ok_or(Error::InvalidDatabase("cell out of range"))?;
+                let len = table_leaf_cell_len(cell, usable)?;
+                let end = pointer
+                    .checked_add(len)
+                    .ok_or(Error::InvalidDatabase("cell too large"))?;
+                if end > page_buf.len() {
+                    return Err(Error::InvalidDatabase("cell out of range"));
+                }
+                total += cell_space_len(len);
+            }
+            total
+        };
+
+        // Binary search for the first rowid (no per-cell metadata vec).
         let mut lo = 0usize;
-        let mut hi = cells.len();
+        let mut hi = header.n_cells;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let (ptr, _) = cells[mid];
-            let cell = &page_buf[ptr as usize..];
+            let ptr = header.cell_pointer(page_buf, mid)?;
+            let cell = page_buf
+                .get(ptr..)
+                .ok_or(Error::InvalidDatabase("cell out of range"))?;
             let (_payload_len, payload_len_len) = read_varint_fast(cell)?;
             let (rid, _) = read_varint_fast(
                 cell.get(payload_len_len..)
@@ -1519,13 +1533,21 @@ impl<'p> BtreeWriter<'p> {
             }
         }
         let start = lo;
-        if start >= cells.len() {
+        if start >= header.n_cells {
             return Ok(None);
         }
 
-        let (start_ptr, start_len) = cells[start];
-        let start_cell =
-            &page_buf[start_ptr as usize..start_ptr as usize + start_len as usize];
+        let start_ptr = header.cell_pointer(page_buf, start)?;
+        let start_cell = page_buf
+            .get(start_ptr..)
+            .ok_or(Error::InvalidDatabase("cell out of range"))?;
+        let start_len = table_leaf_cell_len(start_cell, usable)?;
+        let start_end = start_ptr
+            .checked_add(start_len)
+            .ok_or(Error::InvalidDatabase("cell too large"))?;
+        if start_end > page_buf.len() {
+            return Err(Error::InvalidDatabase("cell out of range"));
+        }
         let (_payload_len, payload_len_len) = read_varint_fast(start_cell)?;
         let (start_rid, _) = read_varint_fast(
             start_cell
@@ -1538,7 +1560,7 @@ impl<'p> BtreeWriter<'p> {
 
         // Determine contiguous removable span.
         let mut remove_count = 1usize;
-        let mut removed_content = cell_space_len(start_len as usize);
+        let mut removed_content = cell_space_len(start_len);
         let mut next_remaining = header.n_cells - 1;
         let next_used_first = (if leaf == 1 { 100 } else { 0 })
             + 8
@@ -1548,14 +1570,27 @@ impl<'p> BtreeWriter<'p> {
             return Ok(Some(0));
         }
 
+        // First cell is removable.
+        self.pager.exec_check()?;
+        self.free_cell_overflow(&page_buf[start_ptr..start_end])?;
+
         while remove_count < rowids.len() {
             let idx = start + remove_count;
-            if idx >= cells.len() {
+            if idx >= header.n_cells {
                 // Remaining rowids are not in this leaf.
                 break;
             }
-            let (ptr, len) = cells[idx];
-            let cell = &page_buf[ptr as usize..ptr as usize + len as usize];
+            let ptr = header.cell_pointer(page_buf, idx)?;
+            let cell = page_buf
+                .get(ptr..)
+                .ok_or(Error::InvalidDatabase("cell out of range"))?;
+            let len = table_leaf_cell_len(cell, usable)?;
+            let end = ptr
+                .checked_add(len)
+                .ok_or(Error::InvalidDatabase("cell too large"))?;
+            if end > page_buf.len() {
+                return Err(Error::InvalidDatabase("cell out of range"));
+            }
             let (_payload_len, payload_len_len) = read_varint_fast(cell)?;
             let (rid, _) = read_varint_fast(
                 cell.get(payload_len_len..)
@@ -1566,7 +1601,7 @@ impl<'p> BtreeWriter<'p> {
             }
 
             next_remaining = header.n_cells - (remove_count + 1);
-            let next_removed_content = removed_content + cell_space_len(len as usize);
+            let next_removed_content = removed_content + cell_space_len(len);
             let next_used = (if leaf == 1 { 100 } else { 0 })
                 + 8
                 + next_remaining * 2
@@ -1574,65 +1609,79 @@ impl<'p> BtreeWriter<'p> {
             if leaf != self.root && (next_remaining == 0 || next_used * 2 < usable as usize) {
                 break;
             }
+
+            self.pager.exec_check()?;
+            self.free_cell_overflow(&page_buf[ptr..end])?;
             removed_content = next_removed_content;
             remove_count += 1;
         }
 
-        // Free overflow chains for removed cells, then rebuild without them.
-        for &(ptr, len) in &cells[start..start + remove_count] {
-            let cell = page_buf
-                .get(ptr as usize..ptr as usize + len as usize)
-                .ok_or(Error::InvalidDatabase("cell out of range"))?;
-            self.pager.exec_check()?;
-            self.free_cell_overflow(cell)?;
-        }
-
         let remaining_n = header.n_cells - remove_count;
-        let page_size = self.pager.header().page_size as usize;
-        let usable_usize = usable as usize;
-        let header_offset = if leaf == 1 { 100 } else { 0 };
         let content = total_content - removed_content;
         if header_offset + 8 + remaining_n * 2 + content > usable_usize {
             return Err(Error::InvalidDatabase("b-tree page overflow"));
         }
 
-        let mut new_page = vec![0u8; page_size];
-        if header_offset > 0 {
-            new_page[..header_offset].copy_from_slice(&page_buf[..header_offset]);
-        }
-        if usable_usize < page_size {
-            new_page[usable_usize..].copy_from_slice(&page_buf[usable_usize..]);
-        }
-        new_page[header_offset] = PAGE_LEAF_TABLE;
-        new_page[header_offset + 3..header_offset + 5]
-            .copy_from_slice(&(remaining_n as u16).to_be_bytes());
-        let content_start = usable_usize - content;
-        let encoded_start = if content_start == 65536 {
-            0u16
-        } else {
-            u16::try_from(content_start)
-                .map_err(|_| Error::InvalidDatabase("content start does not fit in u16"))?
-        };
-        new_page[header_offset + 5..header_offset + 7].copy_from_slice(&encoded_start.to_be_bytes());
+        // Rebuild into a reusable scratch page, then swap into page_buf.
+        DELETE_BATCH_SCRATCH_PAGE.with(|scratch| -> Result<()> {
+            let mut scratch = scratch.borrow_mut();
+            if scratch.len() == page_size {
+                scratch.fill(0);
+            } else {
+                scratch.clear();
+                scratch.resize(page_size, 0);
+            }
+            let new_page = &mut scratch[..];
 
-        let mut offset = usable_usize;
-        let mut ptr_index = 0usize;
-        for &(ptr, len) in cells[..start].iter().chain(cells[start + remove_count..].iter()) {
-            let ptr = ptr as usize;
-            let len = len as usize;
-            let cell_space = cell_space_len(len);
-            offset -= cell_space;
-            new_page[offset..offset + len].copy_from_slice(&page_buf[ptr..ptr + len]);
-            let p = u16::try_from(offset)
-                .map_err(|_| Error::InvalidDatabase("cell offset does not fit in u16"))?;
-            let p_off = header_offset + 8 + ptr_index * 2;
-            new_page[p_off..p_off + 2].copy_from_slice(&p.to_be_bytes());
-            ptr_index += 1;
-        }
-        debug_assert_eq!(ptr_index, remaining_n);
-        debug_assert_eq!(offset, content_start);
+            if header_offset > 0 {
+                new_page[..header_offset].copy_from_slice(&page_buf[..header_offset]);
+            }
+            if usable_usize < page_size {
+                new_page[usable_usize..].copy_from_slice(&page_buf[usable_usize..]);
+            }
+            new_page[header_offset] = PAGE_LEAF_TABLE;
+            new_page[header_offset + 3..header_offset + 5]
+                .copy_from_slice(&(remaining_n as u16).to_be_bytes());
+            let content_start = usable_usize - content;
+            let encoded_start = if content_start == 65536 {
+                0u16
+            } else {
+                u16::try_from(content_start)
+                    .map_err(|_| Error::InvalidDatabase("content start does not fit in u16"))?
+            };
+            new_page[header_offset + 5..header_offset + 7]
+                .copy_from_slice(&encoded_start.to_be_bytes());
 
-        *page_buf = new_page;
+            let mut offset = usable_usize;
+            let mut ptr_index = 0usize;
+            for index in (0..start).chain(start + remove_count..header.n_cells) {
+                let ptr = header.cell_pointer(page_buf, index)?;
+                let cell = page_buf
+                    .get(ptr..)
+                    .ok_or(Error::InvalidDatabase("cell out of range"))?;
+                let len = table_leaf_cell_len(cell, usable)?;
+                let end = ptr
+                    .checked_add(len)
+                    .ok_or(Error::InvalidDatabase("cell too large"))?;
+                if end > page_buf.len() {
+                    return Err(Error::InvalidDatabase("cell out of range"));
+                }
+                let cell_space = cell_space_len(len);
+                offset -= cell_space;
+                new_page[offset..offset + len].copy_from_slice(&page_buf[ptr..end]);
+                let p = u16::try_from(offset)
+                    .map_err(|_| Error::InvalidDatabase("cell offset does not fit in u16"))?;
+                let p_off = header_offset + 8 + ptr_index * 2;
+                new_page[p_off..p_off + 2].copy_from_slice(&p.to_be_bytes());
+                ptr_index += 1;
+            }
+            debug_assert_eq!(ptr_index, remaining_n);
+            debug_assert_eq!(offset, content_start);
+
+            std::mem::swap(page_buf, &mut *scratch);
+            Ok(())
+        })?;
+
         Ok(Some(remove_count))
     }
 

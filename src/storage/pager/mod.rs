@@ -2109,14 +2109,13 @@ impl Pager {
     }
 
     fn write_dirty_pages(&mut self, order: &[u32]) -> Result<()> {
+        const MAX_RUN: usize = 128;
         let page_size = u64::from(self.header.page_size);
-        let page_len = self.header.page_size as usize;
-        let mut run_buf: Vec<u8> = Vec::with_capacity(64 * page_len);
         let mut i = 0;
         while i < order.len() {
             let mut run_end = i + 1;
             while run_end < order.len()
-                && run_end - i < 64
+                && run_end - i < MAX_RUN
                 && order[run_end] == order[run_end - 1] + 1
             {
                 run_end += 1;
@@ -2131,20 +2130,87 @@ impl Pager {
                     .ok_or(Error::InvalidDatabase("dirty page missing from cache"))?;
                 Self::write_file_at(&mut self.file, offset, data.as_slice())?;
             } else {
-                run_buf.clear();
-                for &page_number in &order[i..run_end] {
-                    let data = self
-                        .cache
-                        .get(&page_number)
-                        .ok_or(Error::InvalidDatabase("dirty page missing from cache"))?;
-                    run_buf.extend_from_slice(data.as_slice());
-                }
-                Self::write_file_at(&mut self.file, offset, &run_buf)?;
+                self.write_contiguous_run_at(offset, order, i, run_end, MAX_RUN)?;
             }
             i = run_end;
         }
+
         self.file.sync_all()?;
         Ok(())
+    }
+
+    fn write_contiguous_run_at(
+        &mut self,
+        offset: u64,
+        order: &[u32],
+        start: usize,
+        end: usize,
+        max_run: usize,
+    ) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::io::{IoSlice, Write};
+
+            let count = end - start;
+            debug_assert!(count <= max_run);
+            // Borrow page slices directly and write them with writev to avoid the
+            // extra heap allocation and memcpy of a contiguous staging buffer.
+            let mut slices: [&[u8]; 128] = [&[]; 128];
+            debug_assert!(max_run <= slices.len());
+            let file = &mut self.file;
+            let cache = &self.cache;
+            for (idx, &page_number) in order[start..end].iter().enumerate() {
+                let data = cache
+                    .get(&page_number)
+                    .ok_or(Error::InvalidDatabase("dirty page missing from cache"))?;
+                slices[idx] = data.as_slice();
+            }
+
+            file.seek(SeekFrom::Start(offset))?;
+            let mut cur = 0usize;
+            while cur < count {
+                let mut iov: [IoSlice<'_>; 128] = [IoSlice::new(&[]); 128];
+                let remaining_slices = count - cur;
+                for (j, s) in slices[cur..count].iter().enumerate() {
+                    iov[j] = IoSlice::new(s);
+                }
+                let n = match (&*file).write_vectored(&iov[..remaining_slices]) {
+                    Ok(0) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "failed to write whole page",
+                        )
+                        .into());
+                    }
+                    Ok(n) => n,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err.into()),
+                };
+                let mut remaining = n;
+                while cur < count && remaining >= slices[cur].len() {
+                    remaining -= slices[cur].len();
+                    cur += 1;
+                }
+                if remaining > 0 && cur < count {
+                    slices[cur] = &slices[cur][remaining..];
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = max_run;
+            let page_size = self.header.page_size as usize;
+            let mut run_buf: Vec<u8> = Vec::with_capacity((end - start) * page_size);
+            for &page_number in &order[start..end] {
+                let data = self
+                    .cache
+                    .get(&page_number)
+                    .ok_or(Error::InvalidDatabase("dirty page missing from cache"))?;
+                run_buf.extend_from_slice(data.as_slice());
+            }
+            Self::write_file_at(&mut self.file, offset, &run_buf)
+        }
     }
 
     fn write_file_at(file: &mut File, offset: u64, buf: &[u8]) -> Result<()> {

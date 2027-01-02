@@ -957,50 +957,118 @@ fn materialize_recursive_union_all_fifo(
                     )
             })
         {
+            // Reserve output up front to avoid repeated Vec growth reallocations.
+            // This is an estimate (safe to over/under-estimate).
+            if offset == 0 {
+                let est = if initial_rows.len() == 1 {
+                    let Value::Integer(cur) = initial_rows[0][0] else {
+                        unreachable!("checked above");
+                    };
+                    match simple.cmp {
+                        IntCmpOp::Lt if simple.step > 0 && cur < simple.bound => {
+                            ((i128::from(simple.bound) - i128::from(cur))
+                                / i128::from(simple.step)) as usize
+                                + 2
+                        }
+                        IntCmpOp::Le if simple.step > 0 && cur <= simple.bound => {
+                            ((i128::from(simple.bound) - i128::from(cur))
+                                / i128::from(simple.step)) as usize
+                                + 2
+                        }
+                        IntCmpOp::Gt if simple.step < 0 && cur > simple.bound => {
+                            ((i128::from(cur) - i128::from(simple.bound))
+                                / (-i128::from(simple.step))) as usize
+                                + 2
+                        }
+                        IntCmpOp::Ge if simple.step < 0 && cur >= simple.bound => {
+                            ((i128::from(cur) - i128::from(simple.bound))
+                                / (-i128::from(simple.step))) as usize
+                                + 2
+                        }
+                        _ => 1,
+                    }
+                } else {
+                    initial_rows.len()
+                };
+                let cap = max_output.unwrap_or(est);
+                if cap > output.capacity() {
+                    output.reserve(cap - output.capacity());
+                }
+            }
+
             let mut expansions: usize = 0;
 
             if initial_rows.len() == 1 {
                 let Value::Integer(mut cur) = initial_rows[0][0] else {
                     unreachable!("checked above");
                 };
-                loop {
-                    expansions += 1;
-                    if expansions > MAX_RECURSIVE_EXPANSIONS {
-                        return Err(Error::Message(
-                            "recursive CTE expansion exceeded the safety limit".to_owned(),
-                        ));
-                    }
-                    pager.exec_check()?;
 
-                    let next = if simple.cmp.allows(cur, simple.bound) {
-                        cur.checked_add(simple.step)
-                    } else {
-                        None
-                    };
+                // Tight no-OFFSET/no-LIMIT loop for the common case.
+                if offset == 0 && max_output.is_none() {
+                    loop {
+                        expansions += 1;
+                        if expansions > MAX_RECURSIVE_EXPANSIONS {
+                            return Err(Error::Message(
+                                "recursive CTE expansion exceeded the safety limit".to_owned(),
+                            ));
+                        }
+                        pager.exec_check()?;
 
-                    if offset > 0 {
-                        offset -= 1;
+                        let next = if simple.cmp.allows(cur, simple.bound) {
+                            Some(cur + simple.step)
+                        } else {
+                            None
+                        };
+                        output.push(SourceRow {
+                            values: vec![Value::Integer(cur)],
+                            rowids: vec![None],
+                        });
                         if let Some(n) = next {
                             cur = n;
-                            continue;
+                        } else {
+                            break;
                         }
-                        break;
                     }
-                    if max_output.is_some_and(|cap| output.len() >= cap) {
-                        break;
-                    }
-                    let at_limit = max_output.is_some_and(|cap| output.len() + 1 >= cap);
-                    output.push(SourceRow {
-                        values: vec![Value::Integer(cur)],
-                        rowids: vec![None],
-                    });
-                    if at_limit {
-                        break;
-                    }
-                    if let Some(n) = next {
-                        cur = n;
-                    } else {
-                        break;
+                } else {
+                    loop {
+                        expansions += 1;
+                        if expansions > MAX_RECURSIVE_EXPANSIONS {
+                            return Err(Error::Message(
+                                "recursive CTE expansion exceeded the safety limit".to_owned(),
+                            ));
+                        }
+                        pager.exec_check()?;
+
+                        let next = if simple.cmp.allows(cur, simple.bound) {
+                            Some(cur + simple.step)
+                        } else {
+                            None
+                        };
+
+                        if offset > 0 {
+                            offset -= 1;
+                            if let Some(n) = next {
+                                cur = n;
+                                continue;
+                            }
+                            break;
+                        }
+                        if max_output.is_some_and(|cap| output.len() >= cap) {
+                            break;
+                        }
+                        let at_limit = max_output.is_some_and(|cap| output.len() + 1 >= cap);
+                        output.push(SourceRow {
+                            values: vec![Value::Integer(cur)],
+                            rowids: vec![None],
+                        });
+                        if at_limit {
+                            break;
+                        }
+                        if let Some(n) = next {
+                            cur = n;
+                        } else {
+                            break;
+                        }
                     }
                 }
             } else {
@@ -1023,7 +1091,7 @@ fn materialize_recursive_union_all_fifo(
                     pager.exec_check()?;
 
                     let next = if simple.cmp.allows(cur, simple.bound) {
-                        cur.checked_add(simple.step)
+                        Some(cur + simple.step)
                     } else {
                         None
                     };
